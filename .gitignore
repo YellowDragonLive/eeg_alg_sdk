@@ -1,0 +1,31 @@
+# 本地脑电实测数据与个人档案（不上传）
+sessions/
+
+# Python 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# C 编译产物
+c_core/build/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exp
+*.pdb
+
+# 编辑器与系统文件
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# WorkBuddy 本地记忆
+.workbuddy/
