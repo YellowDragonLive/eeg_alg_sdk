@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EEG 脑电森林 · 统一神经反馈工作台</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+  <link rel="stylesheet" href="css/app.css" />
+</head>
+<body class="antialiased selection:bg-sky-500/30">
+  <div class="max-w-7xl mx-auto p-3 sm:p-5 space-y-4">
+
+    <!-- 顶部统一导航 + 蓝牙设备控制栏 -->
+    <header id="appHeader" class="panel rounded-2xl p-4 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex items-center gap-3">
+          <span id="wsDot" class="w-2.5 h-2.5 rounded-full bg-amber-400"></span>
+          <div>
+            <h1 class="text-base sm:text-lg font-semibold tracking-tight text-slate-100">EEG 脑电森林 · 神经反馈工作台</h1>
+            <p id="statusText" class="text-xs text-slate-400">正在连接本地蓝牙服务 ws://127.0.0.1:9090 ...</p>
+          </div>
+        </div>
+
+        <!-- 4 栏精简主导航 -->
+        <nav class="flex flex-wrap items-center gap-1 bg-slate-950/75 p-1 rounded-xl border border-slate-800/80 text-xs">
+          <button id="tabBtnCalib" class="nav-pill px-3.5 py-1.5 rounded-lg cursor-pointer">① 个人校准</button>
+          <button id="tabBtnTrain" class="nav-pill active px-3.5 py-1.5 rounded-lg cursor-pointer">② 统一训练台</button>
+          <button id="tabBtnForest" class="nav-pill px-3.5 py-1.5 rounded-lg cursor-pointer">③ 脑电森林与对比</button>
+          <button id="tabBtnMonitor" class="nav-pill px-3.5 py-1.5 rounded-lg cursor-pointer">④ 实时信号监控</button>
+        </nav>
+      </div>
+
+      <!-- 蓝牙控制条 + 全局实时 SQI / 眼态 -->
+      <div class="flex flex-wrap items-center gap-2 pt-2.5 border-t border-slate-800/80 text-xs">
+        <span class="text-slate-400">SN</span>
+        <input id="inputSn" type="text" value="2992" class="w-16 px-2 py-1 rounded-lg bg-slate-950 text-slate-100 border border-slate-700 font-mono focus:outline-none focus:border-sky-400" />
+        <button id="btnAutoConnect" class="px-3 py-1 rounded-lg font-medium bg-sky-500 hover:bg-sky-400 text-slate-950 cursor-pointer">一键连接 2992</button>
+        <button id="btnScan" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer">扫描</button>
+        <select id="selDevice" class="min-w-[170px] flex-1 sm:flex-none px-2 py-1 rounded-lg bg-slate-950 text-slate-200 border border-slate-700 font-mono">
+          <option value="">-- 扫描或一键连接 --</option>
+        </select>
+        <label class="flex items-center gap-1 text-slate-400 cursor-pointer select-none">
+          <input id="chkKs1092" type="checkbox" class="accent-sky-400" /> KS1092
+        </label>
+        <button id="btnConnect" class="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-medium cursor-pointer">连接</button>
+        <button id="btnDisconnect" class="px-2 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 cursor-pointer">断开</button>
+
+        <div class="ml-auto flex items-center gap-2">
+          <span id="sqiHeaderBadge" class="px-2.5 py-1 rounded-md bg-slate-800 text-slate-300 border border-slate-700 font-mono text-xs">SQI --</span>
+          <span id="eyeHeaderBadge" class="px-2.5 py-1 rounded-md bg-slate-800 text-slate-400 border border-slate-700 font-mono text-xs">未标定EO/EC</span>
+          <span id="engineBadge" class="hidden md:inline px-2 py-1 rounded-md bg-slate-900 text-sky-300 border border-slate-800 font-mono text-[11px]">引擎: --</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- =================================================================== -->
+    <!-- 模块 1：个人校准中心                                                 -->
+    <!-- =================================================================== -->
+    <main id="viewCalib" class="hidden space-y-4">
+      <section class="panel rounded-2xl p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-2 text-xs">
+            <span class="text-slate-400">当前受试者编号</span>
+            <input id="inputSubjectId" type="text" value="P01_self" class="w-28 px-2.5 py-1 rounded-lg bg-slate-950 text-slate-100 border border-slate-700 font-mono" />
+            <button id="btnLoadSubject" class="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 cursor-pointer">切换/加载档案</button>
+          </div>
+          <span class="text-xs text-slate-400">提示：佩戴前用淡盐水微湿额头与电极，底噪可降低 3,000 倍</span>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+          <div class="rounded-xl bg-slate-950/75 border border-slate-800 p-3 space-y-1">
+            <div class="flex items-center justify-between">
+              <span class="font-semibold text-slate-200">个人静息基线档案（中位数）</span>
+              <span id="profBaseBadge" class="px-2 py-0.5 rounded-full text-[11px] bg-slate-800 text-slate-400">未校准</span>
+            </div>
+            <p id="profBaseInfo" class="text-slate-400 font-mono text-[11px]">--</p>
+          </div>
+          <div class="rounded-xl bg-slate-950/75 border border-slate-800 p-3 space-y-1">
+            <div class="flex items-center justify-between">
+              <span class="font-semibold text-slate-200">个人睁/闭眼 (EO/EC) 两级识别模型</span>
+              <span id="profEoecBadge" class="px-2 py-0.5 rounded-full text-[11px] bg-slate-800 text-slate-400">未标定</span>
+            </div>
+            <p id="profEoecInfo" class="text-slate-400 font-mono text-[11px]">--</p>
+          </div>
+        </div>
+      </section>
+
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <section class="panel rounded-2xl p-5 lg:col-span-5 flex flex-col justify-between space-y-4">
+          <div class="space-y-3">
+            <h2 class="text-sm font-semibold text-emerald-300">A. 个人静息基线校准</h2>
+            <p class="text-xs text-slate-400 leading-relaxed">
+              轻闭双眼采集个人静息 Alpha 绝对能量、相对占比与相干性中位数（自动跳过前 3 秒闭眼瞬态），保存后训练台可一键沿用。
+            </p>
+            <div class="flex items-center gap-2 text-xs">
+              <span class="text-slate-400">采集时长</span>
+              <select id="selBaseCalibSec" class="px-2 py-1 rounded-lg bg-slate-950 text-slate-200 border border-slate-700">
+                <option value="30" selected>30 秒（推荐）</option>
+                <option value="60">60 秒（更稳）</option>
+              </select>
+            </div>
+            <div class="h-2 rounded-full bg-slate-950 border border-slate-800 overflow-hidden">
+              <div id="baseCalibBar" class="h-full bg-gradient-to-r from-emerald-500 to-teal-300 transition-all duration-300" style="width:0%"></div>
+            </div>
+            <div id="baseCalibStatus" class="text-xs text-slate-300 min-h-[32px]">就绪：确认 SQI ≥ 60 后点击开始。</div>
+          </div>
+          <div class="flex items-center gap-2 text-xs">
+            <button id="btnBaseCalibStart" class="px-4 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold cursor-pointer">开始基线校准</button>
+            <button id="btnBaseCalibStop" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 cursor-pointer">取消</button>
+          </div>
+        </section>
+
+        <section class="panel rounded-2xl p-5 lg:col-span-7 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="text-sm font-semibold text-sky-300">B. 个人睁/闭眼 (EO/EC) 标准化模型标定</h2>
+            <span id="eoecStepBadge" class="px-2.5 py-0.5 rounded-full text-[11px] bg-slate-800 text-slate-300 font-mono">待机</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <select id="eoecProtocol" class="px-2 py-1 rounded-lg bg-slate-950 text-slate-200 border border-slate-700">
+              <option value="quick" selected>快速标定：2轮×(20s睁+20s闭)+15s活动 (1分45秒)</option>
+              <option value="standard">标准科研：4轮×(30s睁+30s闭)+20s活动 (4分30秒)</option>
+            </select>
+            <input id="eoecNotes" type="text" placeholder="备注（如 淡盐水湿润）" class="w-40 px-2 py-1 rounded-lg bg-slate-950 text-slate-200 border border-slate-700" />
+            <label class="flex items-center gap-1 text-slate-300 cursor-pointer">
+              <input id="eoecVoice" type="checkbox" checked class="accent-sky-400" /> 语音+提示音
+            </label>
+          </div>
+
+          <div class="rounded-xl bg-slate-950/80 border border-slate-800 p-5 text-center space-y-2">
+            <div id="eoecCueIcon" class="text-4xl font-bold text-sky-300 select-none">+</div>
+            <div id="eoecCueTitle" class="text-lg font-bold text-slate-100">一键标定个人两级睁/闭眼分类器</div>
+            <div id="eoecCueSub" class="text-xs text-slate-400">完成后后端自动拟合并保存个人模型，实时显示留一轮准确率与 AUC</div>
+            <div id="eoecCountdown" class="text-3xl font-mono font-bold text-emerald-300">--</div>
+            <div class="h-1.5 rounded-full bg-slate-900 overflow-hidden mt-2">
+              <div id="eoecProgressBar" class="h-full bg-gradient-to-r from-sky-500 to-emerald-400 transition-all duration-300" style="width:0%"></div>
+            </div>
+            <div id="eoecProgressText" class="text-[11px] font-mono text-slate-500">0%</div>
+          </div>
+
+          <div id="eoecResultBox" class="hidden rounded-xl bg-sky-500/10 border border-sky-500/30 p-3 text-xs text-sky-200">
+            <span id="eoecResultText">--</span>
+          </div>
+
+          <div class="flex items-center gap-2 text-xs">
+            <button id="btnEoecStart" class="px-4 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold cursor-pointer">开始 EO/EC 标定</button>
+            <button id="btnEoecStop" class="px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 cursor-pointer">提前结束并拟合</button>
+            <button id="btnEoecCancel" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 cursor-pointer">取消</button>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- =================================================================== -->
+    <!-- 模块 2：统一训练台（单一引擎 · 3 视图无损切换 · Ghost 影子竞速）       -->
+    <!-- =================================================================== -->
+    <main id="viewTrain" class="space-y-3 relative">
+      <button id="btnExitPure" class="hidden fixed top-4 right-4 z-50 px-3 py-1.5 rounded-lg text-xs bg-slate-900/85 hover:bg-slate-800 text-slate-200 border border-slate-600 cursor-pointer backdrop-blur">
+        退出纯净录屏 (Esc)
+      </button>
+
+      <!-- 4 种训练听觉范式 -->
+      <section id="trainModeRow" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+        <div class="mode-card active rounded-xl p-3 space-y-1" data-mode="novice_pos">
+          <div class="flex items-center justify-between">
+            <span class="font-semibold text-emerald-300">新手 · 正向激励</span>
+            <span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">找感觉</span>
+          </div>
+          <p class="text-slate-400 text-[11px]">达标即给予温暖音景渐强 + 颂钵奖励，快速建立放松体感。</p>
+        </div>
+        <div class="mode-card rounded-xl p-3 space-y-1" data-mode="expert_neg">
+          <div class="flex items-center justify-between">
+            <span class="font-semibold text-amber-300">老手 · 静默纠偏</span>
+            <span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">不打扰</span>
+          </div>
+          <p class="text-slate-400 text-[11px]">达标全程静默沉浸；仅连续走神超阈值时轻敲木鱼提醒。</p>
+        </div>
+        <div class="mode-card rounded-xl p-3 space-y-1" data-mode="tidal_breath">
+          <div class="flex items-center justify-between">
+            <span class="font-semibold text-sky-300">进阶 · 潮汐呼吸</span>
+            <span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300">低干扰</span>
+          </div>
+          <p class="text-slate-400 text-[11px]">海浪随 4-6 呼吸起伏，达标时清澈通透、偏离时自动收暗。</p>
+        </div>
+        <div class="mode-card rounded-xl p-3 space-y-1" data-mode="zen_blind">
+          <div class="flex items-center justify-between">
+            <span class="font-semibold text-purple-300">盲测 · 极简禅修</span>
+            <span class="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300">零数字</span>
+          </div>
+          <p class="text-slate-400 text-[11px]">隐藏实时数值与曲线，消除看数字焦虑，事后完整复盘。</p>
+        </div>
+      </section>
+
+      <!-- 统一训练控制条：参数 + Ghost 影子对手 + 视图切换 + 启动/结束 -->
+      <section id="trainControlBar" class="panel rounded-2xl p-3.5 space-y-2.5 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-2.5">
+          <div class="flex flex-wrap items-center gap-2.5">
+            <!-- 3 视图无损切换 -->
+            <div class="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800">
+              <button id="btnView_art" class="nav-pill active px-2.5 py-1 rounded-md cursor-pointer">艺术直播视图</button>
+              <button id="btnView_data" class="nav-pill px-2.5 py-1 rounded-md cursor-pointer">极客数据视图</button>
+              <button id="btnView_blind" class="nav-pill px-2.5 py-1 rounded-md cursor-pointer">极简盲测</button>
+            </div>
+
+            <select id="selTrainMin" class="px-2 py-1 rounded-lg bg-slate-950 text-slate-200 border border-slate-700">
+              <option value="3">3 分钟</option>
+              <option value="5" selected>5 分钟</option>
+              <option value="10">10 分钟</option>
+              <option value="15">15 分钟</option>
+            </select>
+            <select id="selCalibSec" class="px-2 py-1 rounded-lg bg-slate-950 text-slate-200 border border-slate-700">
+              <option value="20">校准 20s</option>
+              <option value="30" selected>校准 30s</option>
+            </select>
+            <select id="selAlphaMetric" class="px-2 py-1 rounded-lg bg-slate-950 text-slate-200 border border-slate-700">
+              <option value="abs" selected>Alpha 绝对 (µV²)</option>
+              <option value="rel">Alpha 占比 (%)</option>
+            </select>
+
+            <div id="expertDriftRow" class="hidden flex items-center gap-1.5 px-2 py-1 rounded-lg bg-amber-500/10 border border-amber-500/30">
+              <span class="text-amber-300">走神提醒</span>
+              <input id="rngDriftSec" type="range" min="4" max="12" step="1" value="6" class="w-14 accent-amber-400" />
+              <span id="lblDriftSec" class="font-mono text-amber-200">6s</span>
+            </div>
+
+            <div class="flex items-center gap-1">
+              <span class="text-slate-400">音量</span>
+              <input id="rngVolume" type="range" min="0" max="100" value="55" class="w-14 accent-emerald-400" />
+            </div>
+          </div>
+
+          <div class="flex items-center gap-2">
+            <span id="nfbPhaseBadge" class="px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">待机就绪</span>
+            <span id="nfbTimer" class="text-sm font-mono text-sky-300">00:00</span>
+            <button id="btnNfbStart" class="px-4 py-1.5 rounded-lg font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 cursor-pointer">开始训练</button>
+            <button id="btnNfbStop" class="px-3 py-1.5 rounded-lg font-medium bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/40 cursor-pointer">结束并种入森林</button>
+          </div>
+        </div>
+
+        <!-- 第二行：Ghost 影子目标 + 选项开关 -->
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/70">
+          <div class="flex flex-wrap items-center gap-2">
+            <label class="flex items-center gap-1.5 text-purple-300 font-medium cursor-pointer select-none">
+              <input id="chkGhostEnabled" type="checkbox" checked class="accent-purple-400" />
+              Ghost 影子对手
+            </label>
+            <select id="selGhostTarget" class="px-2 py-1 rounded-lg bg-slate-950 text-slate-200 border border-slate-700 font-mono text-[11px] max-w-[260px]">
+              <option value="auto_best">★ 历史最佳（自动加载）</option>
+            </select>
+            <span id="ghostStatusBadge" class="px-2 py-0.5 rounded-md bg-slate-900 text-slate-400 border border-slate-700 font-mono text-[11px]">影子: 就绪</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-3 text-slate-300">
+            <label class="flex items-center gap-1 cursor-pointer select-none"><input id="chkUseSavedBase" type="checkbox" class="accent-emerald-400" /> 沿用已存基线</label>
+            <label class="flex items-center gap-1 cursor-pointer select-none"><input id="chkEyeClosedOnly" type="checkbox" class="accent-sky-400" /> 仅闭眼奖励</label>
+            <label class="flex items-center gap-1 cursor-pointer select-none"><input id="chkAdaptive" type="checkbox" checked class="accent-emerald-400" /> 自适应阈值</label>
+          </div>
+        </div>
+      </section>
+
+      <!-- 视图 A：艺术直播视图（3 套主题 + 影子植株虚实竞速 + 脑波根系 + 纯净录屏） -->
+      <section id="trainStageArt" class="space-y-2.5">
+        <div id="artToolbar" class="panel rounded-xl p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="text-slate-400 mr-1">主题</span>
+            <button data-theme="ink" class="px-2.5 py-1 rounded-lg bg-emerald-500 text-slate-950 font-semibold cursor-pointer">新中式荧光水墨</button>
+            <button data-theme="biolum" class="px-2.5 py-1 rounded-lg bg-slate-900 text-slate-300 border border-slate-700 hover:border-sky-400 cursor-pointer">深海生物发光</button>
+            <button data-theme="herbarium" class="px-2.5 py-1 rounded-lg bg-slate-900 text-slate-300 border border-slate-700 hover:border-sky-400 cursor-pointer">复古植物标本</button>
+            <select id="selArtAspect" class="ml-1 px-2 py-1 rounded-lg bg-slate-950 text-slate-200 border border-slate-700">
+              <option value="16:9" selected>16:9 横屏直播</option>
+              <option value="9:16">9:16 竖屏短视频</option>
+            </select>
+            <label class="flex items-center gap-1 text-slate-300 cursor-pointer ml-1"><input id="chkArtHud" type="checkbox" checked class="accent-sky-400" /> 内行角标</label>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button id="btnArtDemo" class="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/40 cursor-pointer">预览演示</button>
+            <button id="btnArtNewSeed" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer">换种子</button>
+            <button id="btnArtPure" class="px-2.5 py-1 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 text-purple-300 border border-purple-500/40 cursor-pointer">纯净录屏</button>
+            <button id="btnArtExport" class="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 cursor-pointer">导出标本海报 PNG</button>
+          </div>
+        </div>
+        <div id="artStageWrap" class="flex flex-col items-center justify-center">
+          <canvas id="artCanvas" class="rounded-2xl shadow-2xl border border-slate-800/80 block"></canvas>
+          <div class="mt-2 flex flex-wrap items-center justify-center gap-3 text-[11px] font-mono text-slate-400">
+            <span id="artSpeciesInfo" class="text-emerald-300">--</span>
+            <span>· 虚线剪影 = 过去影子植株 · 发光实体 = 此刻正在生长的你 · 底部光脉 = 真实 AF7/AF8 波形</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 视图 B：极客数据视图（与艺术视图共享 100% 同一份训练状态） -->
+      <section id="trainStageData" class="hidden grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div class="panel rounded-2xl p-4 lg:col-span-5 flex flex-col justify-between min-h-[380px]">
+          <div class="flex items-center justify-between text-xs">
+            <span class="text-slate-400">实时禅意呼吸引导</span>
+            <span id="nfbBreathCue" class="text-emerald-300 font-medium">4-6 呼吸</span>
+          </div>
+          <div class="relative flex-1 my-2 flex items-center justify-center">
+            <canvas id="nfbOrbCanvas" class="w-full h-full block"></canvas>
+            <div class="absolute inset-x-0 bottom-2 text-center px-3 pointer-events-none">
+              <div id="nfbPrompt" class="text-xs sm:text-sm font-medium text-slate-200 drop-shadow">--</div>
+            </div>
+          </div>
+          <div class="grid grid-cols-3 gap-2 pt-3 border-t border-slate-800/80 text-center">
+            <div><div class="text-[11px] text-slate-400">达成率</div><div id="nfbRewardRate" class="text-lg font-mono font-bold text-emerald-300">--%</div></div>
+            <div><div class="text-[11px] text-slate-400">当前连击</div><div id="nfbStreak" class="text-lg font-mono font-bold text-sky-300">0.0s</div></div>
+            <div><div class="text-[11px] text-slate-400">实时压力</div><div id="nfbStressNow" class="text-lg font-mono font-bold text-amber-300">--</div></div>
+          </div>
+        </div>
+
+        <div class="panel rounded-2xl p-4 lg:col-span-7 flex flex-col justify-between space-y-3">
+          <div class="space-y-3">
+            <div class="space-y-1">
+              <div class="flex flex-wrap justify-between text-xs font-mono gap-1">
+                <span class="text-emerald-300">α Alpha（<b id="nfbAlphaAbsNow">--</b> µV² / <b id="nfbAlphaDbNow">--</b> dB · 占比 <b id="nfbAlphaRelNow">--</b>%）</span>
+                <span>目标阈值 <b id="nfbAlphaThrLabel" class="text-sky-300">--</b></span>
+              </div>
+              <div class="relative h-3.5 rounded-full bg-slate-950 border border-slate-800 overflow-hidden">
+                <div id="barAlpha" class="h-full bg-gradient-to-r from-emerald-600 to-emerald-400 transition-all duration-200" style="width:0%"></div>
+                <div id="markAlphaThr" class="absolute top-0 bottom-0 w-0.5 bg-white shadow-[0_0_6px_#fff]" style="left:50%"></div>
+              </div>
+            </div>
+
+            <div class="space-y-1">
+              <div class="flex justify-between text-xs font-mono">
+                <span class="text-sky-300">左右额叶 Alpha 相干性 (AF7–AF8)</span>
+                <span>当前 <b id="nfbCohNow">--</b> · 目标 <b id="nfbCohThr" class="text-sky-300">--</b></span>
+              </div>
+              <div class="relative h-3.5 rounded-full bg-slate-950 border border-slate-800 overflow-hidden">
+                <div id="barCoh" class="h-full bg-gradient-to-r from-sky-600 to-cyan-300 transition-all duration-200" style="width:0%"></div>
+                <div id="markCohThr" class="absolute top-0 bottom-0 w-0.5 bg-white shadow-[0_0_6px_#fff]" style="left:50%"></div>
+              </div>
+            </div>
+
+            <div class="relative h-60 w-full"><canvas id="nfbTrendChart"></canvas></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 视图 C：极简盲测视图 -->
+      <section id="trainStageBlind" class="hidden panel rounded-2xl p-12 text-center space-y-4 min-h-[340px] flex flex-col items-center justify-center">
+        <div class="w-16 h-16 rounded-full bg-purple-500/15 border border-purple-400/40 flex items-center justify-center text-2xl text-purple-300">●</div>
+        <div id="blindTimer" class="text-4xl font-mono font-bold text-slate-200">00:00</div>
+        <div id="blindPrompt" class="text-sm text-slate-400 max-w-md">盲测禅修模式：已隐藏所有实时数值与曲线，请轻闭双眼跟随声景自然放松，结束后可在“脑电森林”中 100% 复现今日植株。</div>
+      </section>
+
+      <!-- 训练完成报告卡（所有视图共享） -->
+      <section id="nfbReportCard" class="hidden panel rounded-2xl border border-emerald-500/40 p-4 space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h3 class="text-sm font-semibold text-emerald-300">本次训练完成 · 专属植株已种入“③ 脑电森林”</h3>
+          <span id="repMeta" class="text-[11px] font-mono text-slate-400">--</span>
+        </div>
+        <div class="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
+          <div class="rounded-lg bg-slate-950 p-2"><div class="text-slate-400">Alpha 绝对变化</div><div id="repAlphaAbsLift" class="text-sm font-mono font-bold text-emerald-300 mt-0.5">--</div></div>
+          <div class="rounded-lg bg-slate-950 p-2"><div class="text-slate-400">Alpha 占比变化</div><div id="repAlphaRelLift" class="text-sm font-mono font-bold text-teal-300 mt-0.5">--</div></div>
+          <div class="rounded-lg bg-slate-950 p-2"><div class="text-slate-400">Alpha 相干变化</div><div id="repCohLift" class="text-sm font-mono font-bold text-sky-300 mt-0.5">--</div></div>
+          <div class="rounded-lg bg-slate-950 p-2"><div class="text-slate-400">有效达成率</div><div id="repRewardPct" class="text-sm font-mono font-bold text-amber-300 mt-0.5">--</div></div>
+          <div class="rounded-lg bg-slate-950 p-2"><div class="text-slate-400">最长平静连击</div><div id="repMaxStreak" class="text-sm font-mono font-bold text-purple-300 mt-0.5">--</div></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- =================================================================== -->
+    <!-- 模块 3：脑电森林（行列式每月打卡）+ 植株 100% 复现 + 严格过滤与对比    -->
+    <!-- =================================================================== -->
+    <main id="viewForest" class="hidden space-y-4">
+      <!-- 行列式每月打卡森林 -->
+      <section class="panel rounded-2xl p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div class="flex items-center gap-2">
+            <h2 class="text-sm font-semibold text-emerald-300">我的脑电森林 · 每月打卡矩阵</h2>
+            <span id="forestMonthStats" class="font-mono text-slate-400">--</span>
+          </div>
+          <div class="flex items-center gap-2">
+            <select id="selForestTheme" class="px-2 py-1 rounded-lg bg-slate-950 text-slate-200 border border-slate-700">
+              <option value="ink" selected>水墨主题</option>
+              <option value="biolum">生物发光</option>
+              <option value="herbarium">复古标本</option>
+            </select>
+            <button id="btnPrevMonth" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer">◀ 上月</button>
+            <span id="forestMonthLabel" class="font-mono font-semibold text-slate-100 min-w-[92px] text-center">--</span>
+            <button id="btnNextMonth" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer">下月 ▶</button>
+            <button id="btnRefreshHistory" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer">刷新</button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-7 gap-2 text-center text-[11px] font-mono text-slate-500">
+          <div>周一</div><div>周二</div><div>周三</div><div>周四</div><div>周五</div><div>周六</div><div>周日</div>
+        </div>
+        <div id="forestGrid" class="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-7 gap-2"></div>
+      </section>
+
+      <!-- 选中植株 100% 确定性复现标本卡 -->
+      <section id="specimenCard" class="hidden panel rounded-2xl p-4 grid grid-cols-1 md:grid-cols-12 gap-4 items-center">
+        <div class="md:col-span-5 flex justify-center">
+          <canvas id="specimenCanvas" width="420" height="280" class="rounded-xl border border-slate-800 max-w-full block"></canvas>
+        </div>
+        <div class="md:col-span-7 space-y-3 text-xs">
+          <div>
+            <h3 id="specTitle" class="text-base font-semibold text-emerald-300">--</h3>
+            <p id="specMeta" class="text-slate-400 font-mono mt-1">--</p>
+          </div>
+          <p class="text-slate-400 leading-relaxed">该植株由本次会话保存的 <code>plant_dna</code> 与全程 0.5 秒脑波时间序列 100% 确定性复现。你可以直接将其设为下一次训练的 <b>Ghost 影子对手</b>，或导出 1080×1920 高清标本海报用于打卡分享。</p>
+          <div class="flex flex-wrap gap-2">
+            <button id="btnSpecSetGhost" class="px-3.5 py-1.5 rounded-lg bg-purple-500 hover:bg-purple-400 text-slate-950 font-semibold cursor-pointer">设为 Ghost 影子对手并去挑战</button>
+            <button id="btnSpecExport" class="px-3.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 cursor-pointer">导出 1080×1920 标本海报</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 跨天趋势 + 历史列表 -->
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <section class="panel rounded-2xl p-4 lg:col-span-7 space-y-2">
+          <h2 class="text-sm font-semibold text-slate-100">长期跨次训练趋势</h2>
+          <div class="relative h-60 w-full"><canvas id="longTermChart"></canvas></div>
+        </section>
+        <section class="panel rounded-2xl p-4 lg:col-span-5 space-y-2">
+          <div class="flex items-center justify-between text-xs">
+            <h2 class="text-sm font-semibold text-slate-100">历史记录（可设影子 / 设A / 设B）</h2>
+            <button id="btnClearCompare" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 cursor-pointer">清空对比</button>
+          </div>
+          <div id="historyList" class="space-y-2 max-h-60 overflow-y-auto pr-1 text-xs"></div>
+        </section>
+      </div>
+
+      <!-- 统计期严格度自由调节条 -->
+      <section class="panel rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div class="flex flex-wrap items-center gap-3">
+          <span class="font-semibold text-sky-300">统计过滤范围（实时重算）：</span>
+          <label class="flex items-center gap-1 text-slate-300">SQI ≥
+            <select id="fltMinSqi" class="px-2 py-1 rounded bg-slate-950 border border-slate-700 font-mono">
+              <option value="0">0 (全部)</option><option value="40">40 (宽松)</option><option value="50" selected>50 (标准)</option><option value="70">70 (严格)</option>
+            </select>
+          </label>
+          <label class="flex items-center gap-1 text-slate-300">δ 上限
+            <select id="fltMaxDelta" class="px-2 py-1 rounded bg-slate-950 border border-slate-700 font-mono">
+              <option value="999999">不限</option><option value="3000">3000 µV²</option><option value="1500" selected>1500 µV²</option><option value="500">500 µV²</option>
+            </select>
+          </label>
+          <label class="flex items-center gap-1 text-slate-300">α 上限
+            <select id="fltMaxAlpha" class="px-2 py-1 rounded bg-slate-950 border border-slate-700 font-mono">
+              <option value="999999">不限</option><option value="250" selected>250 µV²</option><option value="100">100 µV²</option>
+            </select>
+          </label>
+          <label class="flex items-center gap-1 text-slate-300">截断末尾
+            <select id="fltTrimEnd" class="px-2 py-1 rounded bg-slate-950 border border-slate-700 font-mono">
+              <option value="0">0s</option><option value="5" selected>5s</option><option value="10">10s</option>
+            </select>
+          </label>
+          <label class="flex items-center gap-1 text-slate-300 cursor-pointer select-none">
+            <input id="fltEcOnly" type="checkbox" class="accent-emerald-400" /> 仅闭眼段(EC)
+          </label>
+        </div>
+        <span id="fltInfoBadge" class="font-mono text-emerald-300">--</span>
+      </section>
+
+      <!-- A/B 并排差异对比表 -->
+      <section id="compareCard" class="hidden panel rounded-2xl p-4 space-y-2">
+        <h2 class="text-sm font-semibold text-slate-100">A / B 并排结果对比表（B - A 变化）</h2>
+        <div class="overflow-x-auto">
+          <table class="w-full text-xs text-left">
+            <thead class="text-slate-400">
+              <tr>
+                <th class="py-1.5">指标</th>
+                <th id="compareHeaderA" class="py-1.5 text-sky-300">记录 A</th>
+                <th id="compareHeaderB" class="py-1.5 text-amber-300">记录 B</th>
+                <th class="py-1.5 text-emerald-300">变化 (B - A)</th>
+              </tr>
+            </thead>
+            <tbody id="compareTableBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 单次/叠加复盘曲线 -->
+      <section class="panel rounded-2xl p-4 space-y-2">
+        <div>
+          <h2 id="replayTitle" class="text-sm font-semibold text-slate-100">单次复盘 / A-B 双曲线叠加对比</h2>
+          <p id="replaySubtitle" class="text-xs text-slate-400">点击森林植株或记录查看全程曲线，同时选“设A / 设B”进行轨迹叠加</p>
+        </div>
+        <div class="relative h-64 w-full"><canvas id="replayChart"></canvas></div>
+      </section>
+    </main>
+
+    <!-- =================================================================== -->
+    <!-- 模块 4：实时信号监控                                                 -->
+    <!-- =================================================================== -->
+    <main id="viewMonitor" class="hidden space-y-4">
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <section class="panel rounded-2xl p-4 lg:col-span-8 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <h2 class="text-sm font-semibold text-slate-100">实时双通道脑电波形 (AF7 / AF8)</h2>
+            <div class="flex items-center gap-2">
+              <button id="toggleAf7" class="px-2 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/40 cursor-pointer">AF7</button>
+              <button id="toggleAf8" class="px-2 py-0.5 rounded bg-pink-500/20 text-pink-300 border border-pink-500/40 cursor-pointer">AF8</button>
+              <select id="selGain" class="px-2 py-0.5 rounded bg-slate-950 text-slate-200 border border-slate-700 font-mono">
+                <option value="25">±25 µV</option><option value="50" selected>±50 µV</option><option value="100">±100 µV</option><option value="200">±200 µV</option>
+              </select>
+            </div>
+          </div>
+          <div class="relative h-56 w-full rounded-xl overflow-hidden border border-slate-800">
+            <canvas id="waveCanvas" class="w-full h-full block"></canvas>
+          </div>
+        </section>
+
+        <section class="panel rounded-2xl p-4 lg:col-span-4 flex flex-col justify-between space-y-3 text-xs">
+          <div class="space-y-2.5">
+            <h2 class="text-sm font-semibold text-slate-100">分层 SQI & 睁闭眼实时判别</h2>
+            <div class="grid grid-cols-2 gap-2 font-mono">
+              <div id="monSqiAf7" class="rounded-lg bg-slate-950 border border-slate-800 p-2 text-slate-200">AF7: --</div>
+              <div id="monSqiAf8" class="rounded-lg bg-slate-950 border border-slate-800 p-2 text-slate-200">AF8: --</div>
+            </div>
+            <div class="rounded-xl bg-slate-950 border border-slate-800 p-3 space-y-1.5">
+              <div class="flex justify-between text-[11px]">
+                <span class="text-slate-400">个人两级 EO/EC 实时置信度</span>
+                <span class="text-emerald-300 font-mono">闭眼倾向</span>
+              </div>
+              <div class="h-2.5 rounded-full bg-slate-900 overflow-hidden">
+                <div id="monEyeProbBar" class="h-full bg-gradient-to-r from-sky-400 to-emerald-400 transition-all duration-200" style="width:50%"></div>
+              </div>
+              <div id="monEyeLabel" class="text-[11px] text-slate-300">--</div>
+            </div>
+          </div>
+          <div class="grid grid-cols-2 gap-2 font-mono text-center">
+            <div class="rounded-lg bg-slate-950 p-2"><div class="text-slate-400 text-[10px]">专注度</div><div id="monFocus" class="text-base font-bold text-sky-300">--</div></div>
+            <div class="rounded-lg bg-slate-950 p-2"><div class="text-slate-400 text-[10px]">压力值</div><div id="monStress" class="text-base font-bold text-amber-300">--</div></div>
+            <div class="rounded-lg bg-slate-950 p-2"><div class="text-slate-400 text-[10px]">疲劳度</div><div id="monFatigue" class="text-base font-bold text-purple-300">--</div></div>
+            <div class="rounded-lg bg-slate-950 p-2"><div class="text-slate-400 text-[10px]">α 相干性</div><div id="monCohAlpha" class="text-base font-bold text-emerald-300">--</div></div>
+          </div>
+        </section>
+      </div>
+
+      <section class="panel rounded-2xl p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div class="flex items-center gap-2">
+            <h2 class="text-sm font-semibold text-slate-100">五频段实时能量曲线</h2>
+            <select id="selPowerMode" class="px-2 py-1 rounded-lg bg-slate-950 text-slate-200 border border-slate-700">
+              <option value="db" selected>绝对能量 (dB)</option>
+              <option value="rel">相对占比 (%)</option>
+            </select>
+          </div>
+          <div id="bandToggleBar" class="flex flex-wrap gap-1.5">
+            <button data-band="0" class="band-chip px-2 py-0.5 rounded bg-slate-700/50 text-slate-200 cursor-pointer">δ Delta</button>
+            <button data-band="1" class="band-chip px-2 py-0.5 rounded bg-purple-500/20 text-purple-300 cursor-pointer">θ Theta</button>
+            <button data-band="2" class="band-chip px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 cursor-pointer">α Alpha</button>
+            <button data-band="3" class="band-chip px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 cursor-pointer">β Beta</button>
+            <button data-band="4" class="band-chip px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 cursor-pointer">γ Gamma</button>
+          </div>
+        </div>
+        <div class="relative h-64 w-full"><canvas id="bandChart"></canvas></div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="fixed bottom-4 right-4 px-3.5 py-2 rounded-lg text-xs font-medium bg-slate-800 text-slate-100 border border-sky-500/40 shadow-lg opacity-0 pointer-events-none transition-opacity duration-200 z-50"></div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
