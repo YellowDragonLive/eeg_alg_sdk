@@ -1,0 +1,19 @@
+--- a/ble/device.py
++++ b/ble/device.py
+@@ -1132,12 +1132,11 @@
+         """
+         def handler(sender: int, data: bytearray) -> None:
+-            # 记录时间戳
+-            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+-
+-            # 打印调试信息
+-            hex_data = data.hex(" ")
+-            self._logger.debug(f"[{timestamp}] [{label}] len={len(data)} data={hex_data}")
++            # 仅在 DEBUG 级别开启时才执行时间戳与 hex 格式化，避免热路径无谓开销
++            if self._logger.isEnabledFor(logging.DEBUG):
++                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
++                hex_data = data.hex(" ")
++                self._logger.debug(f"[{timestamp}] [{label}] len={len(data)} data={hex_data}")
+ 
+             # 触发业务回调
+             self._trigger_callbacks(label, data)
