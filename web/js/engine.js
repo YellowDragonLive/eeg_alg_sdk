@@ -1,10 +1,20 @@
-// 单一训练与 Ghost 影子竞速内核（彻底解耦业务逻辑与 UI 视图渲染）
+// 单一训练与 Ghost 影子竞速内核（均衡防毛刺：5窗中位数+EMA + 双阈值迟滞防抖 + 老手漏桶积分器）
 import { appState, MODE_META, median, toDb, fmtMMSS, toast } from "./state.js";
 import { sendCmd } from "./ws.js";
 import { audioEngine } from "./audio.js";
 import { makeDna, createPlantModel, advancePlantByWindow, getDnaFromSummary } from "./botany.js";
 
 const listeners = new Set();
+
+const DEGLITCH = {
+  MED_WIN: 5,         // 5 窗 (2.5s) 滑动中位数，100% 削平 <=1s 的孤立毛刺
+  EMA_ALPHA: 0.35,    // EMA 平滑系数（时间常数约 1.5s）
+  HYST_DB: 0.5,       // Alpha dB 施密特触发器半带宽 (±0.5 dB)
+  HYST_REL: 1.0,      // Alpha 占比迟滞半带宽 (±1.0%)
+  HYST_COH: 0.03,     // 相干性退出迟滞容差
+  ENTER_WINS: 3,      // 进入正反馈需连续达标 1.5s (3 窗)
+  EXIT_WINS: 4        // 退出正反馈需连续跌破 2.0s (4 窗)
+};
 
 export const engine = {
   phase: "idle", // idle | prep | baseline | training | finished
@@ -25,7 +35,22 @@ export const engine = {
   alphaThr: 10.0, cohThr: 0.45,
   recentRewards: [], recentAlphaVals: [], recentCohVals: [],
   totalValidWins: 0, totalRewardWins: 0, artifactSkipCount: 0, eyeOpenSkipCount: 0,
-  curStreakWins: 0, maxStreakWins: 0, curDriftWins: 0, nudgeCount: 0,
+  curStreakWins: 0, maxStreakWins: 0, nudgeCount: 0,
+
+  // 方案一：滑动中位数 + EMA 滤波状态
+  bufAlphaDb: [], bufAlphaRel: [], bufCoh: [], bufStress: [],
+  smoothAlphaDb: null, smoothAlphaRel: null, smoothCoh: null, smoothStress: null,
+  smoothAlphaAbs: 0,
+
+  // 方案二：施密特触发器 + 持续确认防抖状态
+  inCalmState: false,
+  enterHoldWins: 0,
+  exitHoldWins: 0,
+
+  // 方案三：老手负向反馈漏桶积分器状态
+  driftBucketSec: 0,
+  nudgeCooldownSec: 0,
+
   isRewardNow: false, targetCalmVisual: 0.2,
   promptText: "选择反馈模式与视图，确认 SQI ≥ 60 后点击“开始训练”",
   timerText: "00:00",
@@ -34,8 +59,8 @@ export const engine = {
   plantDna: makeDna(undefined, "ink"),
   livePlant: null,
   ghostEnabled: true,
-  ghostSessionId: null,     // null = 自动历史最佳
-  ghostSession: null,       // 完整 {summary, timeseries}
+  ghostSessionId: null,
+  ghostSession: null,
   ghostTrainSeries: [],
   ghostCursor: 0,
   ghostStreakWins: 0,
@@ -44,11 +69,52 @@ export const engine = {
   ghostDeltaDb: 0,
 
   timeseries: [],
-  trendLabels: [], trendAlphaDb: [], trendGhostDb: [], trendCoh: [], trendThrDb: [],
+  trendLabels: [], trendRawAlphaDb: [], trendAlphaDb: [], trendGhostDb: [], trendCoh: [], trendThrDb: [],
   lastSummary: null
 };
 
 engine.livePlant = createPlantModel(engine.plantDna, 0.5);
+
+function resetFilters() {
+  engine.bufAlphaDb = [];
+  engine.bufAlphaRel = [];
+  engine.bufCoh = [];
+  engine.bufStress = [];
+  engine.smoothAlphaDb = null;
+  engine.smoothAlphaRel = null;
+  engine.smoothCoh = null;
+  engine.smoothStress = null;
+  engine.smoothAlphaAbs = 0;
+  engine.inCalmState = false;
+  engine.enterHoldWins = 0;
+  engine.exitHoldWins = 0;
+  engine.driftBucketSec = 0;
+  engine.nudgeCooldownSec = 0;
+}
+
+function updateSmoothFilters(alphaDb, alphaRel, cohA, stress) {
+  engine.bufAlphaDb.push(alphaDb);
+  engine.bufAlphaRel.push(alphaRel);
+  engine.bufCoh.push(cohA);
+  engine.bufStress.push(stress);
+  if (engine.bufAlphaDb.length > DEGLITCH.MED_WIN) {
+    engine.bufAlphaDb.shift();
+    engine.bufAlphaRel.shift();
+    engine.bufCoh.shift();
+    engine.bufStress.shift();
+  }
+  const mDb = median(engine.bufAlphaDb);
+  const mRel = median(engine.bufAlphaRel);
+  const mCoh = median(engine.bufCoh);
+  const mStr = median(engine.bufStress);
+
+  const a = DEGLITCH.EMA_ALPHA;
+  engine.smoothAlphaDb = engine.smoothAlphaDb === null ? mDb : (a * mDb + (1 - a) * engine.smoothAlphaDb);
+  engine.smoothAlphaRel = engine.smoothAlphaRel === null ? mRel : (a * mRel + (1 - a) * engine.smoothAlphaRel);
+  engine.smoothCoh = engine.smoothCoh === null ? mCoh : (a * mCoh + (1 - a) * engine.smoothCoh);
+  engine.smoothStress = engine.smoothStress === null ? mStr : (a * mStr + (1 - a) * engine.smoothStress);
+  engine.smoothAlphaAbs = Math.pow(10, engine.smoothAlphaDb / 10.0);
+}
 
 export function onEngineUpdate(fn) {
   listeners.add(fn);
@@ -86,7 +152,6 @@ export function setGhostEnabled(enabled) {
 
 export function selectBestGhost(sessions) {
   if (!sessions || !sessions.length) return null;
-  // 按训练期 Alpha 绝对能量与奖励率综合挑选“历史最佳”
   let best = sessions[0];
   let bestScore = -1e9;
   sessions.forEach((s) => {
@@ -137,10 +202,11 @@ function enterTrainingPhase(fromSaved) {
   engine.cohThr = Math.max(0.25, engine.baseCohMed * 0.98);
   engine.phase = "training";
   engine.phaseStartMs = Date.now();
+  resetFilters();
   prepareGhostModel();
   engine.promptText = engine.mode === "expert_neg"
-    ? `老手静默纠偏模式：达标零打扰，连续走神超 ${engine.driftThrSec}s 轻敲木鱼提醒`
-    : "进入训练！跟随 4 秒吸气、6 秒呼气，自然松开额头与眼皮";
+    ? `老手静默纠偏（漏桶防毛刺）：达标静默，累计走神满 ${engine.driftThrSec}s 轻敲木鱼`
+    : "进入训练（防毛刺平滑态）：跟随 4 秒吸气、6 秒呼气，自然松开额头";
   toast(fromSaved
     ? `已沿用个人基线：Alpha=${engine.baseAlphaAbsMed.toFixed(1)}µV²`
     : `中位数基线完成：Alpha=${engine.baseAlphaAbsMed.toFixed(1)}µV² (${engine.baseAlphaRelMed.toFixed(1)}%)`);
@@ -166,6 +232,7 @@ export function startTraining(cfg) {
 
   engine.plantDna = makeDna(undefined, engine.themeId);
   engine.livePlant = createPlantModel(engine.plantDna, 0.5);
+  resetFilters();
   prepareGhostModel();
 
   engine.phase = "prep";
@@ -176,8 +243,8 @@ export function startTraining(cfg) {
   engine.timeseries = [];
   engine.totalValidWins = 0; engine.totalRewardWins = 0;
   engine.artifactSkipCount = 0; engine.eyeOpenSkipCount = 0;
-  engine.curStreakWins = 0; engine.maxStreakWins = 0; engine.curDriftWins = 0; engine.nudgeCount = 0;
-  engine.trendLabels = []; engine.trendAlphaDb = []; engine.trendGhostDb = []; engine.trendCoh = []; engine.trendThrDb = [];
+  engine.curStreakWins = 0; engine.maxStreakWins = 0; engine.nudgeCount = 0;
+  engine.trendLabels = []; engine.trendRawAlphaDb = []; engine.trendAlphaDb = []; engine.trendGhostDb = []; engine.trendCoh = []; engine.trendThrDb = [];
   engine.lastSummary = null;
   engine.promptText = "请放开鼠标、轻轻闭上双眼、放松眉心与眼皮（5 秒后自动开始）...";
   audioEngine.speak("请轻闭双眼，放松额头，五秒后开始");
@@ -217,6 +284,8 @@ export function stopTraining() {
     training_mode_name: MODE_META[engine.mode].short,
     plant_dna: engine.plantDna,
     ghost_id: (engine.ghostEnabled && engine.ghostSession) ? engine.ghostSession.summary.id : null,
+    deglitch_mode: "balanced_med5_ema_hyst_bucket",
+    nudge_count: engine.nudgeCount,
     duration_sec: totalSec,
     valid_windows: cleanTrain.length,
     artifact_skipped_windows: engine.artifactSkipCount,
@@ -254,20 +323,27 @@ export function onEngineWindow(win) {
   const alphaDb = win.alpha_db !== undefined ? win.alpha_db : toDb(alphaAbs);
   const deltaAbs = win.delta_abs !== undefined ? win.delta_abs : 0;
   const cohA = win.coh_alpha || 0;
+  const stress = win.stress || 0;
   const eyeState = win.eye_state || "unknown";
+
+  // 始终更新平滑滤波，让进度条和艺术画面也不被毛刺抖动
+  updateSmoothFilters(alphaDb, alphaRel, cohA, stress);
 
   Object.assign(appState.liveNfb, {
     phase: engine.phase,
-    alphaAbs, alphaDb,
+    alphaAbs: engine.smoothAlphaAbs,
+    alphaDb: engine.smoothAlphaDb,
+    rawAlphaDb: alphaDb,
     alphaThrDb: engine.alphaMetric === "abs" ? toDb(engine.alphaThr) : engine.alphaThr,
-    cohAlpha: cohA,
-    stress: win.stress || 0,
+    cohAlpha: engine.smoothCoh,
+    stress: Math.round(engine.smoothStress),
     sqiMin: minSqi,
     eyeState,
     ecProb: win.ec_prob !== undefined ? win.ec_prob : 0.5,
     ghostActive: Boolean(engine.ghostEnabled && engine.ghostSession),
     ghostLabel: engine.ghostSession ? (engine.ghostSession.summary.timestamp || engine.ghostSession.summary.id).slice(5, 16) : "",
-    ghostDeltaDb: engine.ghostDeltaDb
+    ghostDeltaDb: engine.ghostDeltaDb,
+    driftBucketSec: engine.driftBucketSec
   });
 
   if (engine.phase === "idle" || engine.phase === "finished") {
@@ -306,9 +382,10 @@ export function onEngineWindow(win) {
     engine.timeseries.push({
       t: tTotal, phase: "baseline", eye_state: eyeState, is_artifact: isSevereArtifact ? 1 : 0,
       sqi_af7: q0, sqi_af8: q1,
-      alpha_abs: alphaAbs, alpha_db: alphaDb, alpha_rel: alphaRel, coh_alpha: cohA,
+      alpha_abs: alphaAbs, alpha_db: alphaDb, smooth_alpha_db: Number(engine.smoothAlphaDb.toFixed(2)),
+      alpha_rel: alphaRel, coh_alpha: cohA,
       delta_abs: deltaAbs, theta_abs: win.theta_abs || 0, beta_abs: win.beta_abs || 0, gamma_abs: win.gamma_abs || 0,
-      focus: win.focus, stress: win.stress, fatigue: win.fatigue, rewarded: 0
+      focus: win.focus, stress: stress, fatigue: win.fatigue, rewarded: 0
     });
     if (phaseElapsed >= 3.0 && !isSevereArtifact) {
       engine.baseAlphaAbs.push(alphaAbs);
@@ -331,65 +408,112 @@ export function onEngineWindow(win) {
     return;
   }
 
-  // 正式训练
+  // =========================================================================
+  // 正式训练：均衡防毛刺决策链路（中位数+EMA -> 双阈值迟滞防抖 -> 老手漏桶）
+  // =========================================================================
   const rem = engine.trainTotalSec - phaseElapsed;
   engine.timerText = fmtMMSS(Math.max(0, rem));
   if (rem <= 0) { stopTraining(); return; }
 
   const eyeBlocked = engine.eyeClosedOnly && (eyeState === "eo_active" || eyeState === "eo");
-  let rewarded = false;
-  let composite = 0.4;
-  let rAlpha = 0;
+  let triggerNudge = false;
+  let composite = 0.5;
+
+  if (engine.nudgeCooldownSec > 0) {
+    engine.nudgeCooldownSec = Math.max(0, engine.nudgeCooldownSec - 0.5);
+  }
 
   if (isSevereArtifact) {
+    // 极端伪影：冻结状态机与漏桶，既不给假正反馈也不乱加走神分
     engine.artifactSkipCount++;
-    engine.curStreakWins = 0;
-    engine.isRewardNow = false;
-    engine.targetCalmVisual = 0.15;
-    audioEngine.update({ calm01: 0, rewarded: false, driftSec: 0, driftThrSec: engine.driftThrSec, breathPhase01: 0.5 });
+    audioEngine.update({ calm01: 0, rewarded: false, triggerNudge: false, breathPhase01: 0.5 });
     engine.promptText = minSqi < 40
-      ? "检测到剧烈微动或电极松动 (SQI<40)，暂缓奖励但数据持续记录..."
-      : `检测到大幅动作脉冲 (δ=${deltaAbs.toFixed(0)} µV²)，暂缓奖励但数据持续记录...`;
+      ? "检测到剧烈微动或电极松动 (SQI<40)，已冻结反馈并继续记录..."
+      : `检测到大幅动作脉冲 (δ=${deltaAbs.toFixed(0)} µV²)，已冻结反馈并继续记录...`;
   } else if (eyeBlocked) {
     engine.eyeOpenSkipCount++;
+    engine.inCalmState = false;
+    engine.enterHoldWins = 0;
     engine.curStreakWins = 0;
-    engine.isRewardNow = false;
-    engine.targetCalmVisual = 0.2;
-    audioEngine.update({ calm01: 0, rewarded: false, driftSec: 0, driftThrSec: engine.driftThrSec, breathPhase01: 0.5 });
+    audioEngine.update({ calm01: 0, rewarded: false, triggerNudge: false, breathPhase01: 0.5 });
     engine.promptText = "检测到睁眼状态，暂缓奖励（数据完整记录）...";
   } else {
-    const alphaVal = engine.alphaMetric === "abs" ? alphaAbs : alphaRel;
-    rAlpha = alphaVal / Math.max(0.5, engine.alphaThr);
-    const rCoh = cohA / Math.max(0.1, engine.cohThr);
+    // 方案二：施密特双阈值迟滞 + 持续确认
+    const sDb = engine.smoothAlphaDb;
+    const sRel = engine.smoothAlphaRel;
+    const sCoh = engine.smoothCoh;
+    const sStr = engine.smoothStress;
+    const thrDb = toDb(Math.max(0.5, engine.alphaThr));
+
+    const aboveHigh = engine.alphaMetric === "abs"
+      ? (sDb >= thrDb + DEGLITCH.HYST_DB && sCoh >= engine.cohThr * 0.90 && sStr <= 85)
+      : (sRel >= engine.alphaThr + DEGLITCH.HYST_REL && sCoh >= engine.cohThr * 0.90 && sStr <= 85);
+
+    const belowLow = engine.alphaMetric === "abs"
+      ? (sDb <= thrDb - DEGLITCH.HYST_DB || sCoh <= engine.cohThr * 0.85 - DEGLITCH.HYST_COH || sStr > 88)
+      : (sRel <= engine.alphaThr - DEGLITCH.HYST_REL || sCoh <= engine.cohThr * 0.85 - DEGLITCH.HYST_COH || sStr > 88);
+
+    if (!engine.inCalmState) {
+      if (aboveHigh) {
+        engine.enterHoldWins++;
+        if (engine.enterHoldWins >= DEGLITCH.ENTER_WINS) {
+          engine.inCalmState = true;
+          engine.enterHoldWins = 0;
+          engine.exitHoldWins = 0;
+        }
+      } else {
+        engine.enterHoldWins = Math.max(0, engine.enterHoldWins - 1);
+      }
+    } else {
+      if (belowLow) {
+        engine.exitHoldWins++;
+        if (engine.exitHoldWins >= DEGLITCH.EXIT_WINS) {
+          engine.inCalmState = false;
+          engine.exitHoldWins = 0;
+          engine.enterHoldWins = 0;
+        }
+      } else {
+        engine.exitHoldWins = Math.max(0, engine.exitHoldWins - 1);
+      }
+    }
+
+    const rewarded = engine.inCalmState;
+    const alphaVal = engine.alphaMetric === "abs" ? engine.smoothAlphaAbs : sRel;
+    const rAlpha = alphaVal / Math.max(0.5, engine.alphaThr);
+    const rCoh = sCoh / Math.max(0.1, engine.cohThr);
     composite = 0.65 * Math.min(1.3, rAlpha) + 0.35 * Math.min(1.2, rCoh);
-    rewarded = (rAlpha >= 0.90) && (rCoh >= 0.82) && (composite >= 0.98) && (win.stress <= 85);
 
     engine.totalValidWins++;
     engine.recentRewards.push(rewarded ? 1 : 0);
     engine.recentAlphaVals.push(alphaVal);
-    engine.recentCohVals.push(cohA);
+    engine.recentCohVals.push(sCoh);
     if (engine.recentRewards.length > 40) engine.recentRewards.shift();
     if (engine.recentAlphaVals.length > 40) engine.recentAlphaVals.shift();
     if (engine.recentCohVals.length > 40) engine.recentCohVals.shift();
 
+    // 方案三：老手负向反馈漏桶积分器（走神 +0.5s，达标 -0.5s，不因单点毛刺清零）
     if (rewarded) {
       engine.totalRewardWins++;
       engine.curStreakWins++;
-      engine.curDriftWins = 0;
+      engine.driftBucketSec = Math.max(0, engine.driftBucketSec - 0.5);
       if (engine.curStreakWins > engine.maxStreakWins) engine.maxStreakWins = engine.curStreakWins;
     } else {
       engine.curStreakWins = 0;
-      engine.curDriftWins++;
-      if (engine.mode === "expert_neg" && Math.abs(engine.curDriftWins * 0.5 - engine.driftThrSec) < 0.26) {
+      engine.driftBucketSec = Math.min(engine.driftThrSec + 2.0, engine.driftBucketSec + 0.5);
+      if (engine.mode === "expert_neg" && engine.driftBucketSec >= engine.driftThrSec && engine.nudgeCooldownSec <= 0) {
+        triggerNudge = true;
         engine.nudgeCount++;
+        engine.nudgeCooldownSec = Math.max(6.0, engine.driftThrSec);
+        engine.driftBucketSec = engine.driftThrSec * 0.4; // 提醒后部分泄洪，防止连续误敲
       }
     }
 
+    // 自适应阈值（基于平滑后的中位数稳定收敛）
     if (engine.adaptive && engine.recentRewards.length >= 20 && (engine.totalValidWins % 20 === 0)) {
       const rate = engine.recentRewards.reduce((a, b) => a + b, 0) / engine.recentRewards.length;
       if (engine.recentRewards.length >= 40 && rate === 0) {
-        engine.alphaThr = Math.max(0.5, Math.min(engine.alphaThr * 0.80, Math.max(0.5, median(engine.recentAlphaVals)) * 0.98));
-        engine.cohThr = Math.max(0.20, Math.min(engine.cohThr * 0.92, Math.max(0.20, median(engine.recentCohVals)) * 0.98));
+        engine.alphaThr = Math.max(0.5, Math.min(engine.alphaThr * 0.80, Math.max(0.5, median(engine.recentAlphaVals)) * 0.96));
+        engine.cohThr = Math.max(0.20, Math.min(engine.cohThr * 0.92, Math.max(0.20, median(engine.recentCohVals)) * 0.96));
       } else if (rate > 0.75) {
         engine.alphaThr *= 1.06;
         engine.cohThr = Math.min(0.90, engine.cohThr * 1.03);
@@ -408,38 +532,38 @@ export function onEngineWindow(win) {
     const breath01 = cycle < 4.0 ? (cycle / 4.0) : (1.0 - (cycle - 4.0) / 6.0);
     audioEngine.update({
       calm01: engine.targetCalmVisual,
-      rewarded: rewarded && engine.curStreakWins >= 2,
-      driftSec: engine.curDriftWins * 0.5,
-      driftThrSec: engine.driftThrSec,
+      rewarded: rewarded,
+      triggerNudge: triggerNudge,
       breathPhase01: breath01
     });
 
     if (engine.mode === "expert_neg") {
       engine.promptText = rewarded
-        ? "状态极佳 · 保持静默沉浸（零打扰）"
-        : (engine.curDriftWins * 0.5 >= engine.driftThrSec
-          ? `已轻敲木鱼提醒（走神 ${(engine.curDriftWins * 0.5).toFixed(0)}s），随呼气松开眉心即可回到静默...`
-          : "轻微波动 · 暂不打扰，自主观察呼吸...");
+        ? `状态稳定 · 保持静默沉浸（走神漏桶 ${engine.driftBucketSec.toFixed(1)}/${engine.driftThrSec}s）`
+        : (triggerNudge
+          ? "已轻敲木鱼提醒：请随呼气松开眉心，回到静默状态..."
+          : `轻微偏离 · 走神漏桶蓄积中 (${engine.driftBucketSec.toFixed(1)}/${engine.driftThrSec}s)，达满才提醒...`);
     } else {
       engine.promptText = rewarded
-        ? "很好，Alpha 能量与左右同步性达标，植株正在抽芽生长..."
-        : (rAlpha < 0.90 ? "Alpha 能量略低，放松眼皮并放空思绪..." : "保持放松，让左右额叶自然同步...");
+        ? "平滑趋势持续达标，植株正在稳步生长，保持轻缓呼气..."
+        : (engine.enterHoldWins > 0
+          ? `正在进入放松态 (${(engine.enterHoldWins * 0.5).toFixed(1)}/1.5s 确认中)...`
+          : "放松眼皮与额头，等待平滑趋势越过上阈值...");
     }
   }
 
   const row = {
     t: tTotal, phase: "training", eye_state: eyeState, is_artifact: isSevereArtifact ? 1 : 0,
     sqi_af7: q0, sqi_af8: q1,
-    alpha_abs: alphaAbs, alpha_db: alphaDb, alpha_rel: alphaRel, coh_alpha: cohA,
+    alpha_abs: alphaAbs, alpha_db: alphaDb, smooth_alpha_db: Number(engine.smoothAlphaDb.toFixed(2)),
+    alpha_rel: alphaRel, coh_alpha: cohA, smooth_coh: Number(engine.smoothCoh.toFixed(3)),
     delta_abs: deltaAbs, theta_abs: win.theta_abs || 0, beta_abs: win.beta_abs || 0, gamma_abs: win.gamma_abs || 0,
-    focus: win.focus, stress: win.stress, fatigue: win.fatigue, rewarded: rewarded ? 1 : 0
+    focus: win.focus, stress: stress, fatigue: win.fatigue, rewarded: engine.inCalmState ? 1 : 0
   };
   engine.timeseries.push(row);
 
-  // 推进当前确定性植株
   advancePlantByWindow(engine.livePlant, row, engine.curStreakWins * 0.5, true);
 
-  // 推进 Ghost 影子植株与同时间轴对比
   if (engine.ghostEnabled && engine.ghostPlant && engine.ghostTrainSeries.length > 0) {
     const gIdx = Math.min(engine.ghostCursor, engine.ghostTrainSeries.length - 1);
     const gRow = engine.ghostTrainSeries[gIdx];
@@ -448,28 +572,29 @@ export function onEngineWindow(win) {
       advancePlantByWindow(engine.ghostPlant, gRow, engine.ghostStreakWins * 0.5, false);
       engine.ghostCursor++;
     }
-    const gDb = gRow.alpha_db !== undefined ? gRow.alpha_db : toDb(gRow.alpha_abs || 0);
+    const gDb = gRow.smooth_alpha_db !== undefined ? gRow.smooth_alpha_db : (gRow.alpha_db !== undefined ? gRow.alpha_db : toDb(gRow.alpha_abs || 0));
     engine.ghostAlphaDb = Number(gDb.toFixed(2));
-    engine.ghostDeltaDb = Number((alphaDb - gDb).toFixed(2));
+    engine.ghostDeltaDb = Number((engine.smoothAlphaDb - gDb).toFixed(2));
     appState.liveNfb.ghostDeltaDb = engine.ghostDeltaDb;
   } else {
     engine.ghostAlphaDb = null;
     engine.ghostDeltaDb = 0;
   }
 
-  appState.liveNfb.rewarded = rewarded;
+  appState.liveNfb.rewarded = engine.inCalmState;
   appState.liveNfb.streakSec = engine.curStreakWins * 0.5;
   appState.liveNfb.maxStreakSec = engine.maxStreakWins * 0.5;
   appState.liveNfb.rewardRatePct = engine.totalValidWins > 0 ? (100.0 * engine.totalRewardWins / engine.totalValidWins) : 0;
 
   engine.trendLabels.push(fmtMMSS(phaseElapsed));
-  engine.trendAlphaDb.push(Number(alphaDb.toFixed(2)));
+  engine.trendRawAlphaDb.push(Number(alphaDb.toFixed(2)));
+  engine.trendAlphaDb.push(Number(engine.smoothAlphaDb.toFixed(2)));
   engine.trendGhostDb.push(engine.ghostAlphaDb);
-  engine.trendCoh.push(Number((cohA * 100).toFixed(1)));
+  engine.trendCoh.push(Number((engine.smoothCoh * 100).toFixed(1)));
   engine.trendThrDb.push(Number((engine.alphaMetric === "abs" ? toDb(engine.alphaThr) : engine.alphaThr).toFixed(2)));
   if (engine.trendLabels.length > 90) {
-    engine.trendLabels.shift(); engine.trendAlphaDb.shift(); engine.trendGhostDb.shift();
-    engine.trendCoh.shift(); engine.trendThrDb.shift();
+    engine.trendLabels.shift(); engine.trendRawAlphaDb.shift(); engine.trendAlphaDb.shift();
+    engine.trendGhostDb.shift(); engine.trendCoh.shift(); engine.trendThrDb.shift();
   }
 
   notify("window", { win, row });

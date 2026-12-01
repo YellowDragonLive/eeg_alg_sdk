@@ -128,8 +128,8 @@ class FeedbackAudioEngine {
     osc.start(now); osc.stop(now + 0.6);
   }
 
-  // 实时反馈更新：calm01 (0..1), rewarded (bool), driftSec (连续未达标秒数), driftThrSec (老手纠偏阈值秒数)
-  update({ calm01, rewarded, driftSec, driftThrSec, breathPhase01 }) {
+  // 实时反馈更新：由 engine 的防抖状态机与漏桶积分器统一驱动
+  update({ calm01, rewarded, triggerNudge, breathPhase01 }) {
     if (!this.running || !this.ctx) return;
     const now = this.ctx.currentTime;
 
@@ -141,10 +141,10 @@ class FeedbackAudioEngine {
         this.lastChimeTs = performance.now();
       }
     } else if (this.mode === "expert_neg") {
-      // 老手默认静默；仅连续偏离超过 driftThrSec 时轻敲木鱼提醒（至少间隔 driftThrSec 秒）
+      // 老手默认静默；由漏桶积分器在确认持续走神时显式触发轻敲木鱼
       this.padGain.gain.setTargetAtTime(0.0, now, 0.25);
       this.noiseGain.gain.setTargetAtTime(0.0, now, 0.25);
-      if (!rewarded && driftSec >= driftThrSec && (performance.now() - this.lastNudgeTs > driftThrSec * 1000)) {
+      if (triggerNudge) {
         this.playGentleNudge();
         this.lastNudgeTs = performance.now();
       }

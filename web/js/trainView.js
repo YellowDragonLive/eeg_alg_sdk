@@ -159,10 +159,10 @@ function syncTextElements() {
 function handleEngineEvent(evt, payload) {
   if (evt === "window") {
     const win = payload.win;
-    const alphaAbs = win.alpha_abs !== undefined ? win.alpha_abs : 0;
-    const alphaDb = win.alpha_db !== undefined ? win.alpha_db : toDb(alphaAbs);
-    const alphaRel = win.alpha || 0;
-    const cohA = win.coh_alpha || 0;
+    const alphaAbs = engine.smoothAlphaDb !== null ? engine.smoothAlphaAbs : (win.alpha_abs || 0);
+    const alphaDb = engine.smoothAlphaDb !== null ? engine.smoothAlphaDb : (win.alpha_db ?? toDb(alphaAbs));
+    const alphaRel = engine.smoothAlphaRel !== null ? engine.smoothAlphaRel : (win.alpha || 0);
+    const cohA = engine.smoothCoh !== null ? engine.smoothCoh : (win.coh_alpha || 0);
 
     ui.sparkAlpha.push(alphaDb);
     if (ui.sparkAlpha.length > 60) ui.sparkAlpha.shift();
@@ -191,9 +191,10 @@ function handleEngineEvent(evt, payload) {
     if (engine.phase === "training" && trendChart) {
       trendChart.data.labels = engine.trendLabels;
       trendChart.data.datasets[0].data = engine.trendAlphaDb;
-      trendChart.data.datasets[1].data = engine.trendGhostDb;
-      trendChart.data.datasets[2].data = engine.trendCoh;
-      trendChart.data.datasets[3].data = engine.trendThrDb;
+      trendChart.data.datasets[1].data = engine.trendRawAlphaDb;
+      trendChart.data.datasets[2].data = engine.trendGhostDb;
+      trendChart.data.datasets[3].data = engine.trendCoh;
+      trendChart.data.datasets[4].data = engine.trendThrDb;
       trendChart.update("none");
     }
     syncTextElements();
@@ -355,9 +356,10 @@ export function initTrainView() {
     data: {
       labels: [],
       datasets: [
-        { label: "当前 Alpha (dB)", data: [], borderColor: "#34d399", backgroundColor: "rgba(52,211,153,0.12)", fill: true, borderWidth: 2, tension: 0.3, pointRadius: 0, yAxisID: "y" },
+        { label: "平滑 Alpha 趋势 (dB)", data: [], borderColor: "#34d399", backgroundColor: "rgba(52,211,153,0.14)", fill: true, borderWidth: 2.4, tension: 0.3, pointRadius: 0, yAxisID: "y" },
+        { label: "原始 Alpha 毛刺 (dB)", data: [], borderColor: "rgba(52,211,153,0.22)", borderWidth: 1.0, tension: 0.1, pointRadius: 0, yAxisID: "y" },
         { label: "Ghost 影子 (dB)", data: [], borderColor: "rgba(186,230,253,0.75)", borderDash: [6, 4], borderWidth: 1.6, tension: 0.3, pointRadius: 0, yAxisID: "y" },
-        { label: "Alpha 相干性 (%)", data: [], borderColor: "#38bdf8", borderWidth: 1.5, tension: 0.3, pointRadius: 0, yAxisID: "y1" },
+        { label: "平滑相干性 (%)", data: [], borderColor: "#38bdf8", borderWidth: 1.5, tension: 0.3, pointRadius: 0, yAxisID: "y1" },
         { label: "自适应阈值 (dB)", data: [], borderColor: "#fbbf24", borderDash: [3, 3], borderWidth: 1.2, pointRadius: 0, yAxisID: "y" }
       ]
     },
